@@ -57,6 +57,7 @@ SSH 配置自动还原。
   --passwd-login yes|no   开启 / 关闭 root 密码登录
   --passwd 'PASS'         设置 root 密码并开启 root 密码登录
   --key, --ssh-key 'KEY'  添加 SSH 公钥（可重复指定）
+  --config FILE           从配置文件读 root 密码和公钥（见下方「不在命令行传密码」）
   --user-keep             不删除任何用户，也不询问
   --user-del USER         只删除指定用户（可重复指定），不做其他任何设置；
                           删除前确认，默认 N，-y 时不确认直接删除
@@ -76,13 +77,22 @@ SSH 配置自动还原。
   init.sh --port 2222 --passwd 'p@$$w0rd!&' \
           --key 'ssh-ed25519 AAAAC3... me@host' --dns '8.8.8.8,2001:4860:4860::8888'
 
+不在命令行传密码：命令行参数会出现在进程列表里，root 密码建议用环境变量或配置文件传入，
+  INIT_ROOT_PASSWORD  root 密码，效果同 --passwd
+  INIT_SSH_KEYS       SSH 公钥，多把时一行一把，效果同 --key
+配置文件按 Bash 语法写这两个变量，权限设为 600：
+  INIT_ROOT_PASSWORD='p@$$w0rd!&'
+  INIT_SSH_KEYS='ssh-ed25519 AAAAC3... me@host'
+  init.sh --config /root/init.conf
+命令行的 --passwd 优先；公钥三处的都会加上。
+
 默认用户指 debian、ubuntu、ec2-user 等云镜像自带账号。删除用户时连同 /home 下的用户目录一起删除。
 出口 IP 位于中国大陆时软件源改为中科大镜像。
 EOF
 }
 
 parse_args() {
-  local opt val list dns
+  local opt val list dns key configs=()
   while [ $# -gt 0 ]; do
     opt=$1
     case "$opt" in
@@ -103,9 +113,26 @@ parse_args() {
       --user-del) USER_DEL+=("$val") ;;
       --timezone) TIMEZONE=$val ;;
       --dns) read -r -a list <<<"${val//,/ }"; DNS_SERVERS+=(${list[@]+"${list[@]}"}) ;;
+      --config) configs+=("$val") ;;
       *) die "未知参数: $opt（见 --help）" ;;
     esac
   done
+
+  # 配置文件里的值覆盖同名环境变量；命令行的 --passwd 优先于两者
+  for val in ${configs[@]+"${configs[@]}"}; do
+    # 不用 -f：经 sudo 转交时配置来自 /dev/stdin，是管道不是普通文件
+    [ -r "$val" ] && [ ! -d "$val" ] || die "无法读取配置文件: $val"
+    # shellcheck disable=SC1090
+    . "$val"
+  done
+  if [ -z "$ROOT_PASSWORD" ] && [ -n "${INIT_ROOT_PASSWORD:-}" ]; then
+    ROOT_PASSWORD=$INIT_ROOT_PASSWORD
+    ROOT_LOGIN=${ROOT_LOGIN:-yes}
+  fi
+  while IFS= read -r key; do
+    key=$(trim "$key")
+    if [ -n "$key" ]; then SSH_KEYS+=("$key"); fi
+  done <<<"${INIT_SSH_KEYS:-}"
 
   if [ -n "$SSH_PORT" ] && ! valid_port "$SSH_PORT"; then die "无效的 SSH 端口: $SSH_PORT"; fi
   case "$ROOT_LOGIN" in ""|yes|no) ;; *) die "--passwd-login 只接受 yes 或 no" ;; esac
@@ -128,7 +155,14 @@ ensure_root() {
     script=$(mktemp)
     curl -fsSL "$SCRIPT_URL" -o "$script" || die "下载脚本失败: $SCRIPT_URL"
   fi
-  if command -v sudo >/dev/null 2>&1; then exec sudo bash "$script" "$@"; fi
+  if command -v sudo >/dev/null 2>&1; then
+    # sudo 默认清掉环境变量：环境里的密码和公钥经标准输入当作配置文件转交，不进命令行
+    if [ -n "${INIT_ROOT_PASSWORD:-}${INIT_SSH_KEYS:-}" ]; then
+      exec sudo bash "$script" --config /dev/stdin "$@" < <(
+        printf 'INIT_ROOT_PASSWORD=%q\nINIT_SSH_KEYS=%q\n' "${INIT_ROOT_PASSWORD:-}" "${INIT_SSH_KEYS:-}")
+    fi
+    exec sudo bash "$script" "$@"
+  fi
   # %q 逐个转义参数，密码、公钥中的特殊字符不会被 su 启动的 shell 再次解析
   exec su root -c "$(printf '%q ' bash "$script" "$@")"
 }
@@ -237,7 +271,22 @@ detect_os() {
 pkg_install() {
   if [ "$PKG" != apt ]; then "$PKG" install -y -q "$@"; return; fi
   if [ "$APT_UPDATED" -eq 0 ]; then apt-get update -q; APT_UPDATED=1; fi
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@"
+  apt-get install -y -q "$@"
+}
+
+# apt 全程不弹窗：配置文件冲突保留旧文件，needrestart 自动重启服务，dpkg 锁被占用时最多等 300 秒。
+# 用环境变量和 APT_CONFIG 传给 apt，这样 Docker 官方安装脚本里的 apt-get 也一样生效，且不改系统配置。
+setup_apt_env() {
+  local conf
+  if [ "$PKG" != apt ]; then return 0; fi
+  export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a APT_LISTCHANGES_FRONTEND=none
+  conf=$(mktemp)
+  # shellcheck disable=SC2064  # conf 是局部变量，要在这里展开
+  trap "rm -f '$conf'" EXIT
+  # APT_CONFIG 取代的是 /etc/apt/apt.conf，存在时要引用回来；apt.conf.d 照常读取
+  if [ -f /etc/apt/apt.conf ]; then printf '#include "/etc/apt/apt.conf";\n' >"$conf"; fi
+  printf '%s\n' 'DPkg::Lock::Timeout "300";' 'Dpkg::Options { "--force-confdef"; "--force-confold"; };' >>"$conf"
+  export APT_CONFIG=$conf
 }
 
 # 裸的 ipip.ng 只返回 IP，地区信息在 /geoip 接口
@@ -271,6 +320,7 @@ use_ustc_mirror() {
       done ;;
     rocky)
       files=(/etc/yum.repos.d/[Rr]ocky*.repo)
+      # shellcheck disable=SC2016  # $contentdir 是 repo 文件里的原文，不展开
       sed -i.bak -e 's|^mirrorlist=|#mirrorlist=|g' \
         -e 's|^#baseurl=http://dl.rockylinux.org/$contentdir|baseurl=https://mirrors.ustc.edu.cn/rocky|g' "${files[@]}" ;;
     *)
@@ -330,9 +380,14 @@ setup_ipv4_first() {
 }
 
 setup_bbr() {
-  local qdisc=$BBR_MODE
-  modprobe tcp_bbr 2>/dev/null || true
-  if ! grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+  local qdisc=$BBR_MODE algo="" candidate available
+  # 有的内核（如 XanMod）提供 bbr3 / bbr2，按新到旧选第一个可用的
+  for candidate in bbr3 bbr2 bbr; do modprobe -q "tcp_$candidate" 2>/dev/null || true; done
+  available=$(cat /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null || true)
+  for candidate in bbr3 bbr2 bbr; do
+    if [[ " $available " == *" $candidate "* ]]; then algo=$candidate; break; fi
+  done
+  if [ -z "$algo" ]; then
     warn "当前内核不支持 BBR（需要 4.9+），已跳过"
     return 0
   fi
@@ -341,9 +396,9 @@ setup_bbr() {
     qdisc=fq
   fi
   mkdir -p /etc/sysctl.d
-  printf 'net.core.default_qdisc = %s\nnet.ipv4.tcp_congestion_control = bbr\n' "$qdisc" >/etc/sysctl.d/99-bbr.conf
+  printf 'net.core.default_qdisc = %s\nnet.ipv4.tcp_congestion_control = %s\n' "$qdisc" "$algo" >/etc/sysctl.d/99-bbr.conf
   # 拥塞控制立即生效；队列算法对已存在的网卡要重启后才切换
-  if sysctl -q -p /etc/sysctl.d/99-bbr.conf; then info "已启用 BBR + $qdisc"; else warn "BBR 参数写入失败（容器内可能无权修改）"; fi
+  if sysctl -q -p /etc/sysctl.d/99-bbr.conf; then info "已启用 $algo + $qdisc"; else warn "BBR 参数写入失败（容器内可能无权修改）"; fi
 }
 
 add_ssh_keys() {
@@ -398,7 +453,8 @@ open_ssh_port() {
     firewall-cmd -q --permanent --add-port="$port/tcp"
     firewall-cmd -q --reload
   fi
-  if command -v ufw >/dev/null 2>&1 && ufw status | grep -q '^Status: active'; then
+  # 不用管道：pipefail 下 grep -q 提前退出会让 ufw 收到 SIGPIPE，整条判断变成假
+  if command -v ufw >/dev/null 2>&1 && grep -q '^Status: active' <<<"$(ufw status)"; then
     ufw allow "$port/tcp" >/dev/null
   fi
 }
@@ -416,7 +472,7 @@ restart_sshd() {
 }
 
 setup_sshd() {
-  local settings=() keys f backup tmp listen cfg setting want
+  local settings=() keys f backup tmp listen cfg setting want paths
 
   if [ "$ROOT_LOGIN" = no ] && ! has_authorized_keys; then
     warn "未发现任何 SSH 公钥，关闭 root 密码登录可能导致无法登录，已跳过"
@@ -447,7 +503,9 @@ setup_sshd() {
   fi
 
   backup=/root/sshd-config-backup-$(date +%Y%m%d%H%M%S).tar.gz
-  tar -czf "$backup" -C / etc/ssh/sshd_config $([ -d /etc/ssh/sshd_config.d ] && echo etc/ssh/sshd_config.d)
+  paths=(etc/ssh/sshd_config)
+  if [ -d /etc/ssh/sshd_config.d ]; then paths+=(etc/ssh/sshd_config.d); fi
+  tar -czf "$backup" -C / "${paths[@]}"
 
   # sshd 对同一指令取首次出现的值，Port 则会叠加监听，所以先停用所有旧值
   keys=$(printf '%s\n' "${settings[@]}" | cut -d' ' -f1 | sort -u | paste -sd'|')
@@ -605,7 +663,7 @@ delete_user() {
   # cloud-init 为默认用户写的免密 sudo 规则，一并清掉，避免日后同名用户自动获得 sudo
   f=/etc/sudoers.d/90-cloud-init-users
   if [ -f "$f" ]; then
-    sed -i "/^$user[[:space:]]/d; /^# User rules for $user\$/d" "$f"
+    sed -i "/^${user}[[:space:]]/d; /^# User rules for ${user}\$/d" "$f"
     # 只剩注释时整个文件删掉
     if ! grep -qv '^[[:space:]]*\(#\|$\)' "$f"; then rm -f "$f"; fi
   fi
@@ -694,6 +752,7 @@ main() {
   ensure_root "$@"
   if [ ${#USER_DEL[@]} -gt 0 ]; then user_del_only; return 0; fi
   detect_os
+  setup_apt_env
   local i
   if command -v sshd >/dev/null 2>&1; then
     for i in "${!SSH_KEYS[@]}"; do
