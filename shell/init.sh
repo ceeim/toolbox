@@ -416,7 +416,7 @@ restart_sshd() {
 }
 
 setup_sshd() {
-  local settings=() keys f backup tmp listen
+  local settings=() keys f backup tmp listen cfg setting want
 
   if [ "$ROOT_LOGIN" = no ] && ! has_authorized_keys; then
     warn "未发现任何 SSH 公钥，关闭 root 密码登录可能导致无法登录，已跳过"
@@ -427,6 +427,15 @@ setup_sshd() {
     yes) settings+=("PermitRootLogin yes" "PasswordAuthentication yes") ;;
     no) settings+=("PermitRootLogin prohibit-password") ;;
   esac
+  # 有的云镜像（如腾讯云）显式关了公钥登录或 root 登录，公钥写进去也登不上。
+  # 加了公钥、或要关密码登录（只剩公钥）时，按生效配置补开；本来就开着的不动。
+  if [ ${#SSH_KEYS[@]} -gt 0 ] || [ "$ROOT_LOGIN" = no ]; then
+    cfg=$(sshd -T 2>/dev/null) || cfg=""
+    if ! grep -q '^pubkeyauthentication yes' <<<"$cfg"; then settings+=("PubkeyAuthentication yes"); fi
+    if [ -z "$ROOT_LOGIN" ] && ! grep -Eq '^permitrootlogin (yes|without-password|prohibit-password)$' <<<"$cfg"; then
+      settings+=("PermitRootLogin prohibit-password")
+    fi
+  fi
   if [ ${#settings[@]} -eq 0 ]; then return 0; fi
 
   if [ -n "$ROOT_PASSWORD" ]; then
@@ -466,6 +475,17 @@ setup_sshd() {
     tar -xzf "$backup" -C /
     die "sshd 配置校验失败，已还原（备份: $backup）"
   fi
+  # 核对每项都已生效：别处 Include 进来的配置文件没被上面注释掉，可能抢在前面
+  cfg=$(sshd -T 2>/dev/null) || cfg=""
+  for setting in "${settings[@]}"; do
+    want=${setting,,}
+    if [ "$want" = "permitrootlogin prohibit-password" ]; then want="permitrootlogin (prohibit-password|without-password)"; fi
+    if ! grep -Eqx "$want" <<<"$cfg"; then
+      rm -f "$SSHD_DROPIN"
+      tar -xzf "$backup" -C /
+      die "sshd 设置 $setting 没有生效，已还原（备份: $backup）"
+    fi
+  done
 
   if [ -n "$SSH_PORT" ] && [ "$SSH_PORT" != 22 ]; then open_ssh_port "$SSH_PORT"; fi
   SSHD_BACKUP=$backup
@@ -558,7 +578,8 @@ root_can_login() {
   cfg=$(sshd -T 2>/dev/null) || return 1
   permit=$(awk '$1 == "permitrootlogin" { print $2 }' <<<"$cfg")
   if [ "$permit" = no ]; then return 1; fi
-  if grep -q '^pubkeyauthentication yes' <<<"$cfg" && grep -Eqs '^(ssh-|ecdsa-|sk-)' /root/.ssh/authorized_keys; then
+  # forced-commands-only 只允许带 command= 的公钥，不算能登录
+  if [ "$permit" != forced-commands-only ] && grep -q '^pubkeyauthentication yes' <<<"$cfg" && grep -Eqs '^(ssh-|ecdsa-|sk-)' /root/.ssh/authorized_keys; then
     return 0
   fi
   [ "$permit" = yes ] && grep -q '^passwordauthentication yes' <<<"$cfg" && [ "$(passwd -S root | awk '{ print $2 }')" = P ]
