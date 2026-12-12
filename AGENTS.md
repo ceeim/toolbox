@@ -2,6 +2,15 @@
 
 > 本文件是该项目的 AI 协作规则，优先级高于 ai-workspace 中的通用规则。
 
+## 开工前必读
+
+AI 工作台的通用规则和模型分派规则：
+
+- Windows：`E:\Git\ai-workspace\AGENTS.md`、`E:\Git\ai-workspace\playbooks\model-dispatch.md`
+- macOS / Linux：`~/Git/ai-workspace/AGENTS.md`、`~/Git/ai-workspace/playbooks/model-dispatch.md`
+
+开工前先读并遵守；本文件另有规定的，两者都要遵守。本仓库可能在上级目录之外的 worktree 里运行（如 T3 Code 的 `~/.t3/worktrees/`、Orca 的 `~/orca/workspaces/`），上级目录的规则不会被自动加载，所以在这里直接写明。
+
 ## 项目概览
 
 - 名称：toolbox
