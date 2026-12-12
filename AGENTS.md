@@ -58,7 +58,7 @@ docker run --rm -it -v "$PWD/shell:/s:ro" debian:12 bash /s/<script>.sh --help
 - 行为符合设计、但有代价的设计取舍，列给用户定，不由 AI 自己判成「可以接受」。
 - 原因没查明的异常标「待查」并去查清，不能因为没复现就放行。
 - 写代码补齐边界情况和测试；审代码把边界情况、测试覆盖、规范问题都提出来并修掉；做测试写清次数和判据，不达标就判失败，不自行放宽。
-- 缺陷统一登记在工作台本项目摘要（`ai-workspace/projects/toolbox.md`）的「已知问题」里，逐条由用户定这次修还是下次修，修完写明提交和验证它的测试。
+- 缺陷统一登记在工作台本项目摘要的「已知问题」里（Windows：`E:\Git\ai-workspace\projects\toolbox.md`；macOS / Linux：`~/Git/ai-workspace/projects/toolbox.md`），逐条由用户定这次修还是下次修，修完写明提交和验证它的测试。
 - 本节是用户 2026-11-23 定的硬性要求，和本文件其他规定冲突时以本节为准。
 
 ## 完成时
